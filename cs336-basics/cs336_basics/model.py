@@ -12,6 +12,7 @@ import torch.nn as nn
 from einops import einsum, rearrange
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from cs336_basics.nn_utils import softmax
 
@@ -229,6 +230,12 @@ class BasicsTransformerLM(nn.Module):
         n_params = sum(p.numel() for p in self.parameters())
         return n_params
 
+    def block_forward(self, x, start_layer, end_layer):
+        for i in range(start_layer, end_layer):
+            x = self.layers[i](x)
+        return x
+
+
     def forward(self, x: Int[Tensor, " ... sequence_length"]) -> Float[Tensor, " ... sequence_length vocab_size"]:
         """
         Args:
@@ -256,7 +263,37 @@ class BasicsTransformerLM(nn.Module):
         # (batch size, sequence_length, vocab_size)
         logits = self.lm_head(x)
         return logits
+    def checkpoint_forward(self, x: Int[Tensor, " ... sequence_length"], block_size) -> Float[Tensor, " ... sequence_length vocab_size"]:
+        """
+        Args:
+            x: Input IDs for language modeling.
 
+        Returns: A FloatTensor of shape
+            (batch size, sequence_length, vocab_size) with the predicted unnormalized next-word
+            distribution for each token.
+        """
+        _, sequence_length = x.size()
+        # (batch size, sequence_length, d_model)
+        # NOTE: paper mentions "In the embedding layers, we multiply those
+        # weights by sqrt(d_model)", but we aren't doing that here.
+        embedded_tokens = self.token_embeddings(x)
+
+        # (batch size, sequence_length, d_model)
+        # x = self.positional_encoder(embedded_tokens, positions)
+        x = embedded_tokens
+
+        block_start_index = 0
+        while block_start_index < len(self.layers):
+            # (batch size, sequence_length, d_model)
+            end_index = min(block_start_index+block_size, len(self.layers))
+            x = checkpoint(self.block_forward, x, block_start_index, end_index, use_reentrant=False)
+            block_start_index += block_size
+        
+        # (batch size, sequence_length, d_model)
+        x = self.ln_final(x)
+        # (batch size, sequence_length, vocab_size)
+        logits = self.lm_head(x)
+        return logits
     @torch.no_grad()
     def generate(
         self,
